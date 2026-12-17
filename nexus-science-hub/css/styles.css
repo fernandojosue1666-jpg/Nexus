@@ -1,0 +1,165 @@
+body {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            background-color: #060913;
+            color: #f3f4f6;
+            overflow-x: hidden;
+        }
+        .glass-panel {
+            background: rgba(17, 24, 39, 0.75);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .glass-card {
+            background: rgba(31, 41, 61, 0.45);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .glass-card:hover {
+            border-color: rgba(6, 182, 212, 0.4);
+            transform: translateY(-4px);
+            box-shadow: 0 15px 30px -10px rgba(6, 182, 212, 0.15);
+        }
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: rgba(15, 23, 42, 0.6);
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background: rgba(56, 189, 248, 0.3);
+            border-radius: 9999px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+            background: rgba(56, 189, 248, 0.6);
+        }
+        .gradient-text {
+            background: linear-gradient(135deg, #38bdf8 0%, #8b5cf6 50%, #f43f5e 100%);
+            background-clip: text;
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        @keyframes modalFade {
+            from { opacity: 0; transform: scale(0.96) translateY(10px); }
+            to { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        .animate-modal {
+            animation: modalFade 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+        .profile-photo-frame img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            object-position: center;
+        }
+        @keyframes quizTitleOverlayFade {
+            0% { opacity: 0; }
+            25% { opacity: 1; }
+            75% { opacity: 1; }
+            100% { opacity: 0; }
+        }
+        .animate-quiz-title-overlay {
+            animation: quizTitleOverlayFade 2s ease-in-out forwards !important;
+        }
+        @keyframes nxf { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-9px) } }
+        @keyframes nxw { 0%,100% { transform: rotate(0) } 25% { transform: rotate(-35deg) } 75% { transform: rotate(25deg) } }
+        .nexi-float { animation: nxf 3s ease-in-out infinite; }
+        .nx-wave { transform-origin: 148px 146px; animation: nxw .7s ease-in-out 2; }
+    
+        .profile-cover-info-panel .profile-cover-foreground { position: relative; z-index: 2; }
+
+        /* La portada personalizada termina en la línea divisoria; debajo queda el fondo base de NEXUS. */
+        .profile-cover-top { background: #0b1220; }
+        .profile-cover-top > img { display: block; }
+
+/* ---- Hasta 1023px: la tienda pasa a una columna ---- */
+        @media (max-width: 1023px) {
+            #nexi-card { scroll-margin-top: 4.75rem; padding: 1rem !important; }
+            #nexi-card > * + * { margin-top: .75rem !important; }
+            #nexi { width: 8rem !important; height: 9.25rem !important; }
+            #sec-shop button { min-height: 2.5rem; }
+            #hg-offer { min-height: 2.5rem; }
+        }
+
+        /* ---- Hasta 767px: celulares ---- */
+        @media (max-width: 767px) {
+            html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+            body { touch-action: manipulation; }
+            @supports (min-height: 100dvh) { body.min-h-screen { min-height: 100dvh; } }
+
+            /* Cabecera: que todo quepa sin desbordarse */
+            #hdr-right { gap: .375rem; }
+            #hdr-right > * { margin-left: 0 !important; margin-right: 0 !important; }
+            #user-stats-bar { gap: .5rem; padding: .375rem .625rem !important; }
+            .stat-sep, .stat-rank-wrap { display: none !important; }
+
+            /* Paneles desplegables: ocupan el ancho de la pantalla en vez de salirse por la izquierda */
+            #notif-panel, #profile-dropdown { position: fixed !important; left: .5rem; right: .5rem; top: 4.25rem; width: auto !important; max-width: none !important; margin-top: 0 !important; }
+            #profile-dropdown { left: auto; width: min(16rem, calc(100vw - 1rem)) !important; }
+
+            /* Modales: se pueden desplazar si el teclado o una pantalla baja los recortan */
+            #modal-auth { overflow-y: auto; align-items: flex-start !important; }
+            #modal-auth > div { margin-block: auto; }
+            @supports (height: 1dvh) {
+                #modal-profile > div { max-height: 90dvh !important; }
+                #modal-model > div { max-height: 92dvh !important; }
+            }
+
+            /* Evita que iOS haga zoom al tocar un campo de texto */
+            input, select, textarea { font-size: 16px !important; }
+
+            /* Zonas táctiles más cómodas */
+            .cat-btn { min-height: 2.5rem; }
+
+            /* Sin desenfoque en las tarjetas (rinde mejor en celular; mismo aspecto sobre el fondo oscuro) */
+            .glass-card { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(22, 29, 45, .72); }
+
+            /* Avisos (toasts) a lo ancho de la pantalla */
+            #toast-container { left: 1rem !important; right: 1rem !important; bottom: 1rem !important; }
+        }
+
+        /* ---- Táctil: sin tarjetas "pegadas" en estado hover tras tocar ---- */
+        @media (hover: none) {
+            .glass-card:hover { transform: none; box-shadow: none; border-color: rgba(255, 255, 255, .06); }
+        }
+
+        /* ---- Hasta 639px: celulares en vertical ---- */
+        @media (max-width: 639px) {
+            /* Cabecera: botones de sesión compactos */
+            #auth-buttons { gap: .25rem; }
+            #auth-buttons > * { margin-left: 0 !important; }
+            #auth-buttons button { font-size: .75rem !important; line-height: 1rem !important; padding: .5rem .625rem !important; }
+
+            /* Artículo y quizzes con menos relleno para ganar ancho útil */
+            #art-detail-card { padding: 1rem !important; }
+            #quiz-stage-body > div { padding: 1rem !important; }
+            .sim-head { flex-wrap: wrap; gap: .25rem .75rem; }
+
+            /* Botones de nivel (1/2/3) más compactos */
+            #quiz-container > .grid { gap: .5rem; }
+            #stage-btn-1, #stage-btn-2, #stage-btn-3 { padding: .5rem !important; }
+            #stage-btn-1 > div:last-child, #stage-btn-2 > div:last-child, #stage-btn-3 > div:last-child { font-size: .6875rem !important; line-height: 1.2 !important; }
+
+            /* Opciones con imagen: fila compacta (foto a la izquierda, texto a la derecha) */
+            #img-action-buttons > div { display: flex; align-items: center; gap: .75rem; text-align: left !important; padding: .625rem !important; }
+            #img-action-buttons > div > div { width: 5.5rem !important; height: 4.25rem !important; flex: none; margin-top: 0 !important; font-size: 1.75rem !important; }
+            #img-action-buttons > div > p { margin-top: 0 !important; }
+
+            /* Pestañas de la tienda: repartidas en una sola fila */
+            .shop-tabs { gap: .375rem; }
+            .shop-tabs button { flex: 1 1 auto; justify-content: center; padding: .5rem !important; white-space: nowrap; }
+        }
+
+        /* ---- Hasta 479px: se oculta el texto del logo (queda el icono) ---- */
+        @media (max-width: 479px) {
+            .logo-text { display: none; }
+        }
+
+        /* ---- Hasta 359px: celulares muy angostos ---- */
+        @media (max-width: 359px) {
+            #hdr-right { gap: .25rem; }
+            #sound-btn, #notif-menu > button { width: 2rem !important; height: 2rem !important; }
+            #user-stats-bar { padding: .3rem .5rem !important; }
+        }

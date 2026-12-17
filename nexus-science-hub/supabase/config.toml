@@ -1,0 +1,2 @@
+[functions.award-community-stage]
+verify_jwt = true
