@@ -93,23 +93,76 @@
         }
         // En pantallas estrechas (<1024px) NEXI queda arriba y la lista abajo: avisamos con un toast y llevamos la vista al robot al regatear.
         const isNarrow = () => window.matchMedia('(max-width: 1023px)').matches;
+        function setShopFeedback(message) {
+            const feedback = document.getElementById('shop-feedback');
+            if (!feedback) return;
+            feedback.textContent = message;
+            feedback.classList.toggle('hidden', !message);
+        }
+        let shopPurchasePending = false;
         async function buyShop(id, price) {
             if (!currentUser) { openAuthModal('login'); say('Necesitas iniciar sesión para comprar.', 'sad'); return; }
-            const it = SHOP_ITEMS.find(x => x.id === id), inv = currentUser.inv[it.type]; if (inv.includes(id)) return;
-            if (currentUser.tokens < price) { say(`Te faltan ${price - currentUser.tokens} tokens. Vuelve cuando tengas más.`, 'sad'); if (isNarrow()) showToast(`Te faltan ${price - currentUser.tokens} tokens.`, 'error'); return; }
+            if (shopPurchasePending) return;
+            const it = SHOP_ITEMS.find(x => x.id === id);
+            if (!it) return;
+            setShopFeedback('');
+            if (!currentUser.inv || typeof currentUser.inv !== 'object') currentUser.inv = { m: [], f: [] };
+            if (!Array.isArray(currentUser.inv[it.type])) currentUser.inv[it.type] = [];
+            const inv = currentUser.inv[it.type]; if (inv.includes(id)) return;
+            if (currentUser.tokens < price) {
+                const missing = price - currentUser.tokens;
+                setShopFeedback(`Te faltan ${missing} tokens para comprar ${it.name}.`);
+                say(`Te faltan ${missing} tokens. Vuelve cuando tengas más.`, 'sad');
+                showToast(`Te faltan ${missing} tokens para comprar ${it.name}.`, 'error');
+                return;
+            }
             if (window.NexusBackend && NexusBackend.isReady()) {
-                const { data, error } = await NexusBackend.client.rpc('buy_nexus_shop_item', { p_item_id: id, p_offer_price: price });
-                if (error || !data || !data.success) {
-                    showToast('No se pudo completar la compra en Supabase.', 'error');
-                    return;
+                shopPurchasePending = true;
+                try {
+                    // Los artículos no regateables no admiten oferta: se envía null para que el
+                    // servidor aplique su precio base (antes enviar el precio causaba invalid_price).
+                    const offerPrice = it.haggle ? price : null;
+                    const { data, error } = await NexusBackend.client.rpc('buy_nexus_shop_item', { p_item_id: id, p_offer_price: offerPrice });
+                    if (error || !data || !data.success) {
+                        console.error('NEXUS buy_nexus_shop_item error:', error || data);
+                        const code = data && data.code;
+                        const message = code === 'insufficient_tokens'
+                            ? `Te faltan ${Math.max(0, Number(data.missing) || 0)} tokens para comprar ${it.name}.`
+                            : code === 'invalid_price'
+                                ? 'El precio de la oferta ya no es válido. Abre la tienda e inténtalo de nuevo.'
+                                : code === 'item_not_found'
+                                    ? 'Este artículo ya no está disponible en la tienda.'
+                                    : error
+                                        ? 'No se pudo conectar con la tienda. Revisa tu conexión e inténtalo de nuevo.'
+                                        : 'No se pudo completar la compra en Supabase. Inténtalo de nuevo.';
+                        setShopFeedback(message);
+                        showToast(message, 'error');
+                        return;
+                    }
+                    setShopFeedback('');
+                    closeHaggle();
+                    if (data.already_owned) {
+                        await NexusBackend.hydrateCurrentUser();
+                        await NexusBackend.refreshLeaderboard();
+                        updateUI();
+                        showToast('Ya tienes ese artículo en tu colección.', 'info');
+                        return;
+                    }
+                    Sfx.buy();
+                    await NexusBackend.hydrateCurrentUser();
+                    await NexusBackend.refreshLeaderboard();
+                    updateUI();
+                    NexusBackend.showNewAchievements(data.new_achievements);
+                    showToast(`¡Comprado: ${it.name}!`, 'success');
+                    say(it.type === 'f' ? it.text : '¡Excelente elección! Ya puedes verlo en 3D desde tu colección.', 'love');
+                } catch (err) {
+                    console.error('NEXUS buyShop error:', err);
+                    const message = 'No se pudo conectar con la tienda. Revisa tu conexión e inténtalo de nuevo.';
+                    setShopFeedback(message);
+                    showToast(message, 'error');
+                } finally {
+                    shopPurchasePending = false;
                 }
-                closeHaggle(); Sfx.buy();
-                await NexusBackend.hydrateCurrentUser();
-                await NexusBackend.refreshLeaderboard();
-                updateUI();
-                NexusBackend.showNewAchievements(data.new_achievements);
-                if (isNarrow()) showToast(`¡Comprado: ${it.name}!`, 'success');
-                say(it.type === 'f' ? it.text : '¡Excelente elección! Ya puedes verlo en 3D desde tu colección.', 'love');
                 return;
             }
             if (isNarrow()) showToast(`¡Comprado: ${it.name}!`, 'success');
@@ -168,26 +221,32 @@
 
             let u;
             if (window.NexusBackend && NexusBackend.isReady()) {
-                const { data, error } = await NexusBackend.client.rpc('get_public_profile_by_number', { p_creation_number: requestedId });
-                const row = Array.isArray(data) ? data[0] : null;
-                if (error || !row) {
-                    showToast('No se encontró el perfil de ese investigador.', 'error');
+                try {
+                    const { data, error } = await NexusBackend.client.rpc('get_public_profile_by_number', { p_creation_number: requestedId });
+                    const row = Array.isArray(data) ? data[0] : null;
+                    if (error || !row) {
+                        showToast('No se encontró el perfil de ese investigador.', 'error');
+                        return;
+                    }
+                    await NexusBackend.resolveSignedPaths([row.avatar_path, row.cover_path].filter(Boolean));
+                    u = normalizeUser({
+                        name: row.display_name || 'Investigador',
+                        creationNumber: Number(row.creation_number) || requestedId,
+                        rank: Number(row.rank) || 0,
+                        earned: Number(row.earned_tokens) || 0,
+                        tokens: Number(row.tokens) || 0,
+                        ach: row.achievements || {},
+                        profilePhoto: NexusBackend.mediaUrlFor(row.avatar_path, row.avatar_gif_url),
+                        profileCover: NexusBackend.mediaUrlFor(row.cover_path, row.cover_gif_url),
+                        createdAt: row.created_at
+                    });
+                    u._levelsCount = Number(row.levels_completed) || 0;
+                    u._unlockedCount = Number(row.unlocked_count) || 0;
+                } catch (err) {
+                    console.error('NEXUS openPublicProfile error:', err);
+                    showToast('No se pudo cargar el perfil. Comprueba tu conexión e inténtalo de nuevo.', 'error');
                     return;
                 }
-                await NexusBackend.resolveSignedPaths([row.avatar_path, row.cover_path].filter(Boolean));
-                u = normalizeUser({
-                    name: row.display_name || 'Investigador',
-                    creationNumber: Number(row.creation_number) || requestedId,
-                    rank: Number(row.rank) || 0,
-                    earned: Number(row.earned_tokens) || 0,
-                    tokens: Number(row.tokens) || 0,
-                    ach: row.achievements || {},
-                    profilePhoto: NexusBackend.mediaUrlFor(row.avatar_path, row.avatar_gif_url),
-                    profileCover: NexusBackend.mediaUrlFor(row.cover_path, row.cover_gif_url),
-                    createdAt: row.created_at
-                });
-                u._levelsCount = Number(row.levels_completed) || 0;
-                u._unlockedCount = Number(row.unlocked_count) || 0;
             } else {
                 const users = getUsers();
                 const entry = Object.entries(users).find(([email, saved]) => {
@@ -362,9 +421,22 @@
         function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
         function showToast(msg, type = 'info') {
             const container = document.getElementById('toast-container');
-            const t = document.createElement('div');
-            t.className = `p-3 rounded-xl glass-panel text-xs font-semibold ${type === 'success' ? 'text-emerald-300' : 'text-rose-300'}`;
-            t.innerText = msg;
-            container.appendChild(t);
-            setTimeout(() => t.remove(), 3000);
+            if (!container) return;
+            const style = type === 'success'
+                ? { icon: 'fa-circle-check', iconClass: 'text-emerald-300', textClass: 'text-emerald-100', border: 'border-emerald-500/35' }
+                : type === 'error'
+                    ? { icon: 'fa-circle-exclamation', iconClass: 'text-rose-300', textClass: 'text-rose-100', border: 'border-rose-500/40' }
+                    : { icon: 'fa-circle-info', iconClass: 'text-cyan-300', textClass: 'text-cyan-50', border: 'border-cyan-500/35' };
+            const toast = document.createElement('div');
+            toast.className = `pointer-events-auto flex items-start gap-2.5 w-full sm:w-auto sm:max-w-sm rounded-xl glass-panel px-3.5 py-3 text-xs font-semibold shadow-2xl border ${style.border} ${style.textClass}`;
+            toast.style.background = 'rgba(11, 18, 32, 0.96)';
+            toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+            toast.innerHTML = `<i class="fa-solid ${style.icon} mt-0.5 shrink-0 ${style.iconClass}"></i><span class="min-w-0 flex-1 break-words leading-relaxed"></span><button type="button" aria-label="Cerrar aviso" class="shrink-0 -mr-1 -mt-1 p-1 rounded-lg text-gray-500 hover:text-white hover:bg-white/10"><i class="fa-solid fa-xmark"></i></button>`;
+            toast.querySelector('span').textContent = String(msg);
+            let timeoutId;
+            const remove = () => { clearTimeout(timeoutId); toast.remove(); };
+            toast.querySelector('button').addEventListener('click', remove);
+            container.appendChild(toast);
+            while (container.children.length > 4) container.firstElementChild.remove();
+            timeoutId = setTimeout(remove, type === 'error' ? 7000 : 4500);
         }
