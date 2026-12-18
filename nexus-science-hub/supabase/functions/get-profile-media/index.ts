@@ -7,11 +7,15 @@ const ALLOWED_ORIGINS = new Set(
   (Deno.env.get('NEXUS_ALLOWED_ORIGINS') ?? '')
     .split(',').map((value) => value.trim()).filter(Boolean),
 );
+const TRUSTED_PRODUCTION_ORIGINS = new Set([
+  'https://nexussciencehub.netlify.app',
+]);
 const LOCAL_DEV_ORIGIN_RE = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const STORAGE_PATH_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[^/]{1,180}$/i;
 
 function isAllowedOrigin(origin: string): boolean {
   if (!origin) return false;
+  if (TRUSTED_PRODUCTION_ORIGINS.has(origin)) return true;
   if (ALLOWED_ORIGINS.has(origin)) return true;
   return LOCAL_DEV_ORIGIN_RE.test(origin);
 }
@@ -74,10 +78,14 @@ Deno.serve(async (request: Request) => {
   });
 
   // Only sign paths that are currently referenced by an active profile.
-  const { data: profiles } = await adminClient
+  const { data: profiles, error: profileLookupError } = await adminClient
     .from('profiles')
     .select('avatar_path, cover_path')
     .or(`avatar_path.in.(${uniquePaths.join(',')}),cover_path.in.(${uniquePaths.join(',')})`);
+  if (profileLookupError) {
+    console.error('NEXUS profile lookup failed:', profileLookupError.code ?? 'unknown');
+    return json(500, { error: 'profile_lookup_failed' }, origin);
+  }
 
   const allowedSet = new Set<string>();
   for (const row of profiles ?? []) {
