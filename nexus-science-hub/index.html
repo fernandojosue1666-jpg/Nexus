@@ -422,7 +422,7 @@
                     </div>
                 </div>
             </div>
-            <p class="text-[10px] leading-relaxed text-gray-600"><i class="fa-solid fa-circle-info mr-1"></i>Esta edición guarda amistades, comentarios y chats en el almacenamiento local de este navegador; los mensajes no tienen cifrado de extremo a extremo y no se sincronizan entre dispositivos. Para mensajería realmente privada y comunicación entre usuarios desde distintos dispositivos, NEXUS necesita un servidor con autenticación segura, cifrado y base de datos.</p>
+            <p class="text-[10px] leading-relaxed text-gray-600"><i class="fa-solid fa-circle-info mr-1"></i>Con Supabase, las amistades y los mensajes privados se guardan en la base de datos y se sincronizan entre dispositivos. El chat global solo muestra los mensajes enviados desde la sesión actual; al recargar o iniciar sesión de nuevo, la vista se reinicia sin borrar el historial almacenado. Los mensajes privados no tienen cifrado de extremo a extremo.</p>
         </section>
 
         <!-- SECTION: MEMBERSHIPS -->
@@ -441,6 +441,7 @@
         <!-- SECTION: ARTICLE DETAIL -->
             <section id="sec-shop" class="hidden space-y-6">
             <div class="text-center space-y-1"><h2 class="text-3xl font-extrabold text-white"><i class="fa-solid fa-store text-amber-400 mr-2"></i>Tienda de NEXI</h2><p class="text-gray-400 text-sm">Modelos 3D del mundo, datos curiosos y consejos. ¡Y atrévete a regatear!</p></div>
+            <p id="shop-feedback" class="hidden rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-100" role="alert" aria-live="assertive"></p>
             <div class="grid lg:grid-cols-[300px_1fr] gap-6">
                 <div id="nexi-card" class="glass-card rounded-3xl p-5 border border-gray-800 space-y-4 text-center lg:sticky lg:top-24 self-start">
                     <svg id="nexi" viewBox="0 0 200 230" class="w-44 h-52 mx-auto nexi-float">
@@ -685,8 +686,8 @@
         </div>
     </div>
 
-    <!-- TOAST CONTAINER -->
-    <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+    <!-- TOAST CONTAINER: por encima de badges externos y alejado del borde inferior -->
+    <div id="toast-container" class="fixed bottom-16 right-5 z-[9999] flex flex-col gap-2 pointer-events-none" style="z-index:2147483000"></div>
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="js/supabase-config.js"></script>
