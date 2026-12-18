@@ -25,6 +25,7 @@
 
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     const signedUrlCache = new Map();
+    let visibilityBound = false;
 
     const state = {
         authUser: null,
@@ -38,7 +39,11 @@
         privateMessages: [],
         profilesById: new Map(),
         recoveryMode: false,
-        pollHandle: null
+        pollHandle: null,
+        globalChatFloorId: null,
+        globalChatSessionEpoch: 0,
+        realtimeChannel: null,
+        realtimeTimers: Object.create(null)
     };
 
     async function resolveSignedPaths(paths) {
@@ -302,28 +307,93 @@
         return mapped;
     }
 
+    function mapGlobalChatRow(m) {
+        const prof = state.profilesById.get(m.sender_id) || {};
+        return {
+            id: m.id,
+            senderId: m.sender_id,
+            name: prof.name || 'Investigador',
+            creationNumber: prof.creationNumber || '?',
+            photo: prof.photo || '',
+            text: m.body,
+            createdAt: m.created_at ? new Date(m.created_at).getTime() : Date.now()
+        };
+    }
+
+    // El chat global visible pertenece solo a esta carga/inicio de sesión.
+    // La línea base usa el id (bigint identity) para no depender del reloj del cliente.
+    async function resetGlobalChatSession() {
+        const epoch = ++state.globalChatSessionEpoch;
+        state.globalChat = [];
+        state.globalChatFloorId = null;
+        if (!client) return null;
+        let floor = 0;
+        try {
+            const { data, error } = await client
+                .from('global_chat')
+                .select('id')
+                .order('id', { ascending: false })
+                .limit(1);
+            if (!error && Array.isArray(data) && data.length) floor = Number(data[0].id) || 0;
+        } catch (err) {
+            console.warn('NEXUS: no se pudo establecer la línea base del chat global.', err);
+        }
+        if (epoch === state.globalChatSessionEpoch) {
+            state.globalChatFloorId = floor;
+            // Descarta cualquier mensaje anterior al inicio de sesión que haya podido
+            // entrar por Realtime mientras se consultaba la línea base.
+            state.globalChat = (state.globalChat || []).filter(message =>
+                message && (Number(message.id) > floor || !Number.isFinite(Number(message.id)))
+            );
+        }
+        return floor;
+    }
+
+    async function ingestGlobalChatRow(row) {
+        if (!client || !row || row.id == null) return;
+        const floor = Number(state.globalChatFloorId || 0);
+        if (floor > 0 && Number(row.id) <= floor) return;
+        await fetchProfilesByIds([row.sender_id]);
+        const message = mapGlobalChatRow(row);
+        const index = state.globalChat.findIndex(m => String(m.id) === String(message.id));
+        if (index >= 0) state.globalChat[index] = { ...state.globalChat[index], ...message };
+        else state.globalChat.push(message);
+        state.globalChat.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0) || (a.createdAt || 0) - (b.createdAt || 0));
+        if (state.globalChat.length > 500) state.globalChat = state.globalChat.slice(-500);
+        if (typeof renderGlobalChat === 'function' && typeof communityView !== 'undefined' && communityView === 'global') {
+            renderGlobalChat();
+        }
+    }
+
     async function refreshGlobalChat() {
         if (!client) return [];
+        if (state.globalChatFloorId == null) await resetGlobalChatSession();
+        const floor = Number(state.globalChatFloorId || 0);
         const { data, error } = await client
             .from('global_chat')
             .select('id, sender_id, body, created_at')
-            .order('created_at', { ascending: false })
-            .limit(150);
+            .gt('id', floor)
+            .order('id', { ascending: false })
+            .limit(500);
         if (error || !Array.isArray(data)) return state.globalChat;
         const ordered = data.slice().reverse();
-        await fetchProfilesByIds(ordered.map(m => m.sender_id));
-        state.globalChat = ordered.map(m => {
-            const prof = state.profilesById.get(m.sender_id) || {};
-            return {
-                id: m.id,
-                senderId: m.sender_id,
-                name: prof.name || 'Investigador',
-                creationNumber: prof.creationNumber || '?',
-                photo: prof.photo || '',
-                text: m.body,
-                createdAt: m.created_at ? new Date(m.created_at).getTime() : Date.now()
-            };
+        await fetchProfilesByIds([
+            ...ordered.map(m => m.sender_id),
+            ...(state.globalChat || []).map(m => m && m.senderId).filter(Boolean)
+        ]);
+        // Conserva los mensajes que Realtime pudo insertar mientras la consulta estaba en vuelo.
+        const byId = new Map(ordered.map(row => {
+            const message = mapGlobalChatRow(row);
+            return [String(message.id), message];
+        }));
+        (state.globalChat || []).forEach(message => {
+            if (!message || message.id == null) return;
+            const key = String(message.id);
+            if (!byId.has(key) && (Number(message.id) > floor || !Number.isFinite(Number(message.id)))) byId.set(key, message);
         });
+        state.globalChat = Array.from(byId.values())
+            .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0) || (a.createdAt || 0) - (b.createdAt || 0))
+            .slice(-500);
         return state.globalChat;
     }
 
@@ -338,20 +408,47 @@
         const [reqRes, frRes, msgRes] = await Promise.all([
             client.from('friend_requests').select('id, sender_id, recipient_id, status, created_at').eq('status', 'pending').or(`sender_id.eq.${uid},recipient_id.eq.${uid}`),
             client.from('friendships').select('user_low, user_high, created_at').or(`user_low.eq.${uid},user_high.eq.${uid}`),
-            client.from('messages').select('id, sender_id, recipient_id, body, created_at, read_at').or(`sender_id.eq.${uid},recipient_id.eq.${uid}`).order('created_at', { ascending: true }).limit(500)
+            // Los 500 mensajes MÁS RECIENTES (antes se pedían los 500 más antiguos y los nuevos desaparecían).
+            client.from('messages').select('id, sender_id, recipient_id, body, created_at, read_at').or(`sender_id.eq.${uid},recipient_id.eq.${uid}`).order('created_at', { ascending: false }).limit(500)
         ]);
-        state.friendRequests = reqRes.data || [];
-        state.friendships = frRes.data || [];
-        state.privateMessages = msgRes.data || [];
+        // Ante un fallo transitorio de red se conserva lo ya cargado en vez de vaciar la lista.
+        if (!reqRes.error && Array.isArray(reqRes.data)) state.friendRequests = reqRes.data;
+        if (!frRes.error && Array.isArray(frRes.data)) state.friendships = frRes.data;
+
+        const current = Array.isArray(state.privateMessages) ? state.privateMessages : [];
+        const pending = current.filter(m => m && m._pending);
+        const existing = current.filter(m => m && !m._pending);
+        let rows;
+        if (!msgRes.error && Array.isArray(msgRes.data)) {
+            const fetched = msgRes.data.slice().reverse();
+            const fetchedIds = new Set(fetched.map(r => String(r.id)));
+            // Conserva mensajes que Realtime pudo insertar mientras la consulta estaba en vuelo,
+            // sin dejar crecer la lista más allá de los 500 más recientes.
+            rows = fetched.concat(existing.filter(m => m.id != null && !fetchedIds.has(String(m.id))))
+                .sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime())
+                .slice(-500);
+        } else {
+            rows = existing;
+        }
+        const unmatchedPending = msgRes.error ? pending : pending.filter(p => !rows.some(r =>
+            !r._pending && r.sender_id === p.sender_id && r.recipient_id === p.recipient_id && r.body === p.body
+        ));
+        state.privateMessages = rows.concat(unmatchedPending).sort((a, b) => {
+            if (a._pending && !b._pending) return 1;
+            if (!a._pending && b._pending) return -1;
+            return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+        });
         const peerIds = [
             ...state.friendRequests.flatMap(r => [r.sender_id, r.recipient_id]),
-            ...state.friendships.flatMap(f => [f.user_low, f.user_high])
+            ...state.friendships.flatMap(f => [f.user_low, f.user_high]),
+            ...rows.flatMap(m => [m.sender_id, m.recipient_id])
         ];
         await fetchProfilesByIds(peerIds);
     }
 
     async function refreshAll(options = {}) {
         if (!client) return;
+        if (options.resetGlobalChat) await resetGlobalChatSession();
         await Promise.all([
             hydrateCurrentUser(),
             refreshLeaderboard(),
@@ -367,40 +464,209 @@
         }
     }
 
+    function scheduleRealtime(key, fn, delay = 140) {
+        if (state.realtimeTimers[key]) clearTimeout(state.realtimeTimers[key]);
+        state.realtimeTimers[key] = setTimeout(() => {
+            delete state.realtimeTimers[key];
+            Promise.resolve().then(fn).catch(err => console.warn('NEXUS Realtime (' + key + '):', err));
+        }, delay);
+    }
+
+    async function handlePrivateMessageRow(row, eventType) {
+        if (!row || !state.authUser) return;
+        const uid = state.authUser.id;
+        if (eventType === 'DELETE') {
+            if (row.id == null) return;
+            if (row.sender_id && row.sender_id !== uid && row.recipient_id !== uid) return;
+            state.privateMessages = (state.privateMessages || []).filter(m => String(m.id) !== String(row.id));
+        } else {
+            if (!row.sender_id || !row.recipient_id) return;
+            if (row.sender_id !== uid && row.recipient_id !== uid) return;
+            // Si el mensaje propio llega por Realtime antes de que responda el RPC,
+            // retiramos el globo optimista para no duplicarlo.
+            if (row.sender_id === uid) {
+                state.privateMessages = (state.privateMessages || []).filter(m => !(
+                    m._pending && m.sender_id === row.sender_id && m.recipient_id === row.recipient_id && m.body === row.body
+                ));
+            }
+            const index = state.privateMessages.findIndex(m => !m._pending && String(m.id) === String(row.id));
+            if (index >= 0) state.privateMessages[index] = { ...state.privateMessages[index], ...row, _pending: false };
+            else state.privateMessages.push(row);
+            state.privateMessages.sort((a, b) => {
+                if (a._pending && !b._pending) return 1;
+                if (!a._pending && b._pending) return -1;
+                return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+            });
+            await fetchProfilesByIds([row.sender_id, row.recipient_id]);
+        }
+        if (typeof currentUser !== 'undefined' && currentUser) {
+            if (typeof renderSocialSection === 'function') renderSocialSection();
+            else if (typeof renderPrivateChat === 'function') renderPrivateChat();
+        }
+    }
+
+    async function handleNotificationRow(row) {
+        if (!row || !state.authUser || row.recipient_id !== state.authUser.id) return;
+        const previousIds = new Set(
+            (typeof currentUser !== 'undefined' && currentUser && Array.isArray(currentUser.notifs) ? currentUser.notifs : [])
+                .map(n => String(n.id || ''))
+        );
+        await hydrateCurrentUser();
+        if (typeof renderNotifs === 'function' && typeof currentUser !== 'undefined' && currentUser) renderNotifs();
+        const notif = typeof currentUser !== 'undefined' && currentUser && Array.isArray(currentUser.notifs)
+            ? currentUser.notifs.find(n => String(n.id) === String(row.id))
+            : null;
+        if (!notif || notif.read || previousIds.has(String(row.id))) return;
+        if (document.visibilityState === 'visible') {
+            if (typeof showToast === 'function') showToast(notif.title + (notif.text ? ': ' + notif.text : ''), notif.type === 'message' ? 'info' : 'success');
+        } else if (typeof showIncomingBrowserNotification === 'function') {
+            showIncomingBrowserNotification(notif);
+        }
+    }
+
+    async function refreshLiveViews() {
+        if (!client) return;
+        try {
+            await Promise.all([hydrateCurrentUser(), refreshGlobalChat()]);
+            await refreshSocial();
+            if (typeof currentUser !== 'undefined' && currentUser) {
+                if (typeof renderNotifs === 'function') renderNotifs();
+                if (typeof renderSocialSection === 'function') renderSocialSection();
+            }
+            if (typeof renderGlobalChat === 'function' && typeof communityView !== 'undefined' && communityView === 'global') {
+                renderGlobalChat();
+            }
+        } catch (err) {
+            console.warn('NEXUS live refresh:', err);
+        }
+    }
+
+    function setupRealtime() {
+        if (!client || state.realtimeChannel) return;
+        try {
+            const channel = client.channel('nexus-live-sync');
+            channel
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'global_chat' }, payload => {
+                    ingestGlobalChatRow(payload.new).catch(err => console.warn('NEXUS chat global Realtime:', err));
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, payload => {
+                    const row = payload.eventType === 'DELETE' ? payload.old : payload.new;
+                    handlePrivateMessageRow(row, payload.eventType).catch(err => console.warn('NEXUS mensajes Realtime:', err));
+                })
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, payload => {
+                    handleNotificationRow(payload.new).catch(err => console.warn('NEXUS notificaciones Realtime:', err));
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'friend_requests' }, () => {
+                    scheduleRealtime('social', async () => {
+                        await refreshSocial();
+                        if (typeof currentUser !== 'undefined' && currentUser && typeof renderSocialSection === 'function') renderSocialSection();
+                    });
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => {
+                    scheduleRealtime('social', async () => {
+                        await refreshSocial();
+                        if (typeof currentUser !== 'undefined' && currentUser && typeof renderSocialSection === 'function') renderSocialSection();
+                    });
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'community_quizzes' }, () => {
+                    scheduleRealtime('community', async () => {
+                        await refreshCommunity();
+                        if (typeof renderCommunity === 'function') renderCommunity();
+                        if (typeof renderArticles === 'function') renderArticles();
+                    });
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'quiz_comments' }, () => {
+                    scheduleRealtime('community', async () => {
+                        await refreshCommunity();
+                        if (typeof renderCommunityQuizzes === 'function') renderCommunityQuizzes();
+                    });
+                })
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'quiz_votes' }, () => {
+                    scheduleRealtime('community', async () => {
+                        await refreshCommunity();
+                        if (typeof renderCommunityQuizzes === 'function') renderCommunityQuizzes();
+                    });
+                })
+                .subscribe(status => {
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') console.warn('NEXUS Realtime:', status);
+                });
+            state.realtimeChannel = channel;
+        } catch (err) {
+            console.warn('NEXUS: no se pudo iniciar Realtime; se usará el sondeo periódico.', err);
+        }
+    }
+
+    function teardownRealtime() {
+        if (!client || !state.realtimeChannel) return;
+        const channel = state.realtimeChannel;
+        state.realtimeChannel = null;
+        try { client.removeChannel(channel); } catch (err) { console.warn('NEXUS Realtime cleanup:', err); }
+    }
+
     async function init() {
         if (!client) return;
         const { error: schemaError } = await client.from('ranks_catalog').select('rank').limit(1);
         if (schemaError) throw schemaError;
 
+        const syncRealtimeAuth = session => {
+            if (!client.realtime || typeof client.realtime.setAuth !== 'function') return;
+            try { client.realtime.setAuth((session && session.access_token) || null); } catch (err) { console.warn('NEXUS Realtime auth:', err); }
+        };
+
         client.auth.onAuthStateChange((event, session) => {
+            if (event === 'SIGNED_OUT') {
+                state.session = null;
+                state.authUser = null;
+                syncRealtimeAuth(null);
+                teardownRealtime();
+                if (typeof currentUser !== 'undefined') currentUser = null;
+                resetGlobalChatSession().then(() => refreshAll()).catch(err => console.warn('NEXUS refresh:', err));
+                return;
+            }
+            if (event === 'SIGNED_IN') {
+                state.session = session || null;
+                syncRealtimeAuth(session);
+                // Re-suscribe con el token nuevo para que Realtime aplique las políticas RLS del usuario actual.
+                teardownRealtime();
+                setupRealtime();
+                resetGlobalChatSession().then(() => refreshAll()).catch(err => console.warn('NEXUS refresh:', err));
+                return;
+            }
+            if (event === 'TOKEN_REFRESHED') {
+                state.session = session || null;
+                syncRealtimeAuth(session);
+                return;
+            }
             if (event === 'PASSWORD_RECOVERY') {
                 state.recoveryMode = true;
+                syncRealtimeAuth(session);
                 if (typeof openAuthModal === 'function') openAuthModal('login');
                 if (typeof showRecoveryNewPasswordForm === 'function') showRecoveryNewPasswordForm();
             }
-            if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'TOKEN_REFRESHED') {
-                state.session = session || null;
-                refreshAll().catch(err => console.warn('NEXUS refresh:', err));
-            }
         });
 
+        // Asegura el token persistido antes de abrir el canal Realtime.
+        try {
+            const { data: sessionData } = await client.auth.getSession();
+            if (sessionData && sessionData.session) {
+                state.session = sessionData.session;
+                syncRealtimeAuth(sessionData.session);
+            }
+        } catch (_) {}
+        setupRealtime();
+        await resetGlobalChatSession();
         await refreshAll();
 
+        if (!visibilityBound) {
+            visibilityBound = true;
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) refreshLiveViews();
+            });
+        }
         if (!state.pollHandle) {
-            state.pollHandle = window.setInterval(async () => {
+            state.pollHandle = window.setInterval(() => {
                 if (document.hidden) return;
-                try {
-                    await hydrateCurrentUser();
-                    await refreshSocial();
-                    await refreshGlobalChat();
-                    if (typeof renderNotifs === 'function' && currentUser) renderNotifs();
-                    if (typeof renderSocialSection === 'function' && currentUser && !document.getElementById('sec-social')?.classList.contains('hidden')) {
-                        renderSocialSection();
-                    }
-                    if (typeof renderGlobalChat === 'function' && typeof communityView !== 'undefined' && communityView === 'global' && !document.getElementById('sec-community')?.classList.contains('hidden')) {
-                        renderGlobalChat();
-                    }
-                } catch (_) {}
+                refreshLiveViews();
             }, 6000);
         }
     }
@@ -417,6 +683,8 @@
         refreshLeaderboard,
         refreshCommunity,
         refreshGlobalChat,
+        resetGlobalChatSession,
+        ingestGlobalChatRow,
         refreshSocial,
         refreshAll,
         init

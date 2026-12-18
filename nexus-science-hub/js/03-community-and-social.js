@@ -146,11 +146,16 @@ function setCommunityView(view) {
             const quiz = getCommunityQuizzes().find(item => String(item.id) === String(quizId));
             if (!canManageCommunityQuiz(quiz)) { showToast('Solo el creador puede administrar este nivel.', 'error'); return; }
             if (window.NexusBackend && NexusBackend.isReady() && quiz.fromSupabase) {
-                const { error } = await NexusBackend.client.from('community_quizzes').update({ is_active: !!active }).eq('id', quizId);
-                if (error) { showToast('No se pudo actualizar el estado del quiz.', 'error'); return; }
-                await NexusBackend.refreshCommunity();
-                renderCommunityQuizzes();
-                showToast(active ? 'Tu quiz volvió a estar visible en la Comunidad.' : 'Tu quiz quedó oculto. Puedes reactivarlo desde "Mis creaciones".', 'success');
+                try {
+                    const { error } = await NexusBackend.client.from('community_quizzes').update({ is_active: !!active }).eq('id', quizId);
+                    if (error) { showToast('No se pudo actualizar el estado del quiz.', 'error'); return; }
+                    await NexusBackend.refreshCommunity();
+                    renderCommunityQuizzes();
+                    showToast(active ? 'Tu quiz volvió a estar visible en la Comunidad.' : 'Tu quiz quedó oculto. Puedes reactivarlo desde "Mis creaciones".', 'success');
+                } catch (err) {
+                    console.error('NEXUS setCommunityQuizActive error:', err);
+                    showToast('No se pudo actualizar el estado del quiz. Comprueba tu conexión.', 'error');
+                }
                 return;
             }
             const list = readCustomQuizzes();
@@ -168,11 +173,16 @@ function setCommunityView(view) {
             if (!canManageCommunityQuiz(quiz)) { showToast('Solo el creador puede borrar este nivel.', 'error'); return; }
             if (!window.confirm('¿Borrar este quiz permanentemente? Se eliminará de la Comunidad y no podrás recuperarlo.')) return;
             if (window.NexusBackend && NexusBackend.isReady() && quiz.fromSupabase) {
-                const { error } = await NexusBackend.client.from('community_quizzes').delete().eq('id', quizId);
-                if (error) { showToast('No se pudo eliminar el quiz en Supabase.', 'error'); return; }
-                await NexusBackend.refreshCommunity();
-                renderCommunityQuizzes();
-                showToast('El quiz fue eliminado.', 'success');
+                try {
+                    const { error } = await NexusBackend.client.from('community_quizzes').delete().eq('id', quizId);
+                    if (error) { showToast('No se pudo eliminar el quiz en Supabase.', 'error'); return; }
+                    await NexusBackend.refreshCommunity();
+                    renderCommunityQuizzes();
+                    showToast('El quiz fue eliminado.', 'success');
+                } catch (err) {
+                    console.error('NEXUS deleteCommunityQuiz error:', err);
+                    showToast('No se pudo eliminar el quiz. Comprueba tu conexión e inténtalo de nuevo.', 'error');
+                }
                 return;
             }
             writeCustomQuizzes(readCustomQuizzes().filter(item => String(item.id) !== String(quizId)));
@@ -183,9 +193,12 @@ function setCommunityView(view) {
             showToast('El quiz fue eliminado.', 'success');
         }
 
-        // Chat global local: se comparte entre las cuentas que usan este mismo navegador.
-        // Para sincronización real entre dispositivos hace falta un backend.
+        // Chat global: con Supabase se muestra solo lo posterior a esta carga/inicio de sesión
+        // y se sincroniza por Realtime. Sin backend, la sala vive en memoria y se reinicia al recargar.
         const GLOBAL_CHAT_KEY = 'nexus_global_chat_v1';
+        let localGlobalChatSession = [];
+        let globalChatSending = false;
+        try { store.removeItem(GLOBAL_CHAT_KEY); } catch (_) {}
 
         // Devuelve la posición real del usuario en el ranking general por puntos acumulados.
         // Solo los tres primeros reciben una etiqueta TOP en el chat global.
@@ -224,17 +237,53 @@ function setCommunityView(view) {
         }
 
         function getGlobalChatMessages() {
-            if (window.NexusBackend && NexusBackend.isReady()) return NexusBackend.state.globalChat || [];
-            try {
-                const raw = store.getItem(GLOBAL_CHAT_KEY) || '[]';
-                if (raw.length > 1_500_000) return [];
-                const data = JSON.parse(raw);
-                return Array.isArray(data) ? data.slice(-500).filter(message => message && typeof message === 'object' &&
-                    typeof message.text === 'string' && message.text.length <= 500 &&
-                    typeof message.name === 'string' && message.name.length <= 40 &&
-                    typeof message.email === 'string' && message.email.length <= 254) : [];
-            } catch (e) { return []; }
+            if (window.NexusBackend && NexusBackend.isReady()) {
+                const backendState = NexusBackend.state || {};
+                const remote = Array.isArray(backendState.globalChat) ? backendState.globalChat : [];
+                const floor = Number(backendState.globalChatFloorId || 0);
+                return remote.filter(message => message && (Number.isFinite(Number(message.id)) ? Number(message.id) > floor : true));
+            }
+            return localGlobalChatSession.slice(-500);
         }
+
+        async function resetGlobalChatSession() {
+            localGlobalChatSession = [];
+            try { store.removeItem(GLOBAL_CHAT_KEY); } catch (_) {}
+            if (window.NexusBackend && NexusBackend.isReady() && typeof NexusBackend.resetGlobalChatSession === 'function') {
+                try { await NexusBackend.resetGlobalChatSession(); } catch (_) {}
+            }
+            if (communityView === 'global') renderGlobalChat();
+        }
+
+        async function openGlobalChatProfile(identifier) {
+            const raw = String(identifier || '').trim();
+            if (!raw) { showToast('No se pudo identificar este perfil.', 'error'); return; }
+            const useRemote = Boolean(window.NexusBackend && NexusBackend.isReady());
+            if (useRemote) {
+                if (currentUser && raw === currentUser.id) { openProfileModal(); return; }
+                let profile = NexusBackend.state.profilesById.get(raw);
+                if (!profile) {
+                    await NexusBackend.refreshGlobalChat();
+                    profile = NexusBackend.state.profilesById.get(raw);
+                }
+                const number = Number(profile && profile.creationNumber);
+                if (!Number.isSafeInteger(number) || number < 1) {
+                    showToast('No se encontró el perfil de este investigador.', 'error');
+                    return;
+                }
+                await openPublicProfile(number);
+                return;
+            }
+            if (currentUser && normalizeEmailKey(raw) === normalizeEmailKey(currentUser.email)) { openProfileModal(); return; }
+            const account = getPublicAccount(raw);
+            const number = Number(account && account.creationNumber);
+            if (!Number.isSafeInteger(number) || number < 1) {
+                showToast('No se encontró el perfil de este investigador.', 'error');
+                return;
+            }
+            await openPublicProfile(number);
+        }
+
         function renderGlobalChat() {
             const box = document.getElementById('global-chat-messages');
             const count = document.getElementById('global-chat-count');
@@ -245,7 +294,12 @@ function setCommunityView(view) {
             if (count) count.textContent = `${messages.length} ${messages.length === 1 ? 'mensaje' : 'mensajes'}`;
             const currentBadge = currentUser ? getGlobalChatIdentityBadge(useRemote ? currentUser.id : currentUser.email) : null;
             if (hint) hint.textContent = currentUser ? `Conectado como ${currentUser.name}${currentBadge ? ' · ' + currentBadge.label : ''} · ID #${currentUser.creationNumber || '?'}` : 'Debes iniciar sesión para participar en el chat.';
-            box.innerHTML = messages.length ? messages.slice(-250).map(message => {
+            const previousTop = box.scrollTop;
+            const hadRendered = box.dataset.rendered === '1';
+            const wasNearBottom = box.scrollHeight - previousTop - box.clientHeight < 110;
+            const lastMessage = messages.length ? messages[messages.length - 1] : null;
+            const lastIsOwn = !!(lastMessage && currentUser && (useRemote ? lastMessage.senderId === currentUser.id : normalizeEmailKey(lastMessage.email) === normalizeEmailKey(currentUser.email)));
+            box.innerHTML = messages.length ? messages.map(message => {
                 const own = useRemote
                     ? !!(currentUser && message.senderId === currentUser.id)
                     : !!(currentUser && normalizeEmailKey(message.email) === normalizeEmailKey(currentUser.email));
@@ -257,37 +311,67 @@ function setCommunityView(view) {
                 const avatarSrc = useRemote
                     ? (isValidProfileImageData(message.photo) ? message.photo : '')
                     : (authorAccount && isValidProfileImageData(authorAccount.profilePhoto) ? authorAccount.profilePhoto : '');
-                const avatar = avatarSrc ? `<img src="${esc(avatarSrc)}" alt="" class="w-8 h-8 rounded-full object-cover">` : `<div class="w-8 h-8 rounded-full bg-cyan-500/15 border border-cyan-500/25 text-cyan-200 flex items-center justify-center text-xs font-black">${esc((message.name || 'I').charAt(0).toUpperCase())}</div>`;
-                return `<div class="flex ${own ? 'justify-end' : 'justify-start'} gap-2 items-end">${own ? '' : `<div class="shrink-0">${avatar}</div>`}<div class="max-w-[88%] min-w-0"><div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1 ${own ? 'justify-end' : ''}"><span class="text-[10px] font-extrabold ${own ? 'text-cyan-300' : 'text-emerald-300'}">${name}</span>${badgeMarkup}<span class="text-[9px] text-gray-600">#${esc(message.creationNumber || '?')} · ${timestamp}</span></div><div class="rounded-2xl px-3 py-2.5 ${own ? 'bg-cyan-500/15 border border-cyan-500/25 text-cyan-50 rounded-br-sm' : 'bg-space-800 border border-gray-700 text-gray-200 rounded-bl-sm'}"><p class="text-xs whitespace-pre-wrap break-words">${esc(message.text || '')}</p></div></div>${own ? `<div class="shrink-0">${avatar}</div>` : ''}</div>`;
+                const avatarInner = avatarSrc
+                    ? `<img src="${esc(avatarSrc)}" alt="" class="w-8 h-8 rounded-full object-cover">`
+                    : `<span class="w-8 h-8 rounded-full bg-cyan-500/15 border border-cyan-500/25 text-cyan-200 flex items-center justify-center text-xs font-black">${esc((message.name || 'I').charAt(0).toUpperCase())}</span>`;
+                const profileId = useRemote ? message.senderId : message.email;
+                const profileArg = inlineSafeArg(profileId || '');
+                const profileAttrs = profileId
+                    ? `type="button" onclick="openGlobalChatProfile(decodeURIComponent('${profileArg}'))" title="Ver perfil de ${name}"`
+                    : 'type="button" disabled';
+                const avatarButton = `<button ${profileAttrs} class="w-8 h-8 shrink-0 rounded-full overflow-hidden bg-space-800 border border-gray-700 hover:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/60 transition-colors" aria-label="Ver perfil de ${name}">${avatarInner}</button>`;
+                const nameButton = `<button ${profileAttrs} class="text-[10px] font-extrabold ${own ? 'text-cyan-300' : 'text-emerald-200'} hover:underline decoration-dotted underline-offset-2 focus:outline-none focus:ring-2 focus:ring-cyan-400/60 rounded">${name}</button>`;
+                return `<div class="flex ${own ? 'justify-end' : 'justify-start'} gap-2 items-end">${own ? '' : `<div class="shrink-0">${avatarButton}</div>`}<div class="max-w-[88%] min-w-0"><div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1 ${own ? 'justify-end' : ''}">${nameButton}${badgeMarkup}<span class="text-[9px] text-gray-600">#${esc(message.creationNumber || '?')} · ${timestamp}</span></div><div class="rounded-2xl px-3 py-2.5 ${own ? 'bg-cyan-500/15 border border-cyan-500/25 text-cyan-50 rounded-br-sm' : 'bg-space-800 border border-gray-700 text-gray-200 rounded-bl-sm'}"><p class="text-xs whitespace-pre-wrap break-words">${esc(message.text || '')}</p></div></div>${own ? `<div class="shrink-0">${avatarButton}</div>` : ''}</div>`;
             }).join('') : '<div class="h-full min-h-[250px] flex flex-col items-center justify-center text-center"><div class="w-14 h-14 rounded-2xl bg-space-800 border border-gray-700 flex items-center justify-center text-2xl text-cyan-300"><i class="fa-regular fa-comments"></i></div><p class="text-sm font-bold text-white mt-3">La sala está tranquila</p><p class="text-xs text-gray-500 mt-1">Sé el primero en enviar un mensaje.</p></div>';
-            box.scrollTop = box.scrollHeight;
+            if (!hadRendered || wasNearBottom || lastIsOwn) box.scrollTop = box.scrollHeight;
+            else box.scrollTop = previousTop;
+            box.dataset.rendered = '1';
         }
+
         async function sendGlobalChatMessage() {
             if (!currentUser) { openAuthModal('login'); showToast('Inicia sesión para escribir en el chat global.', 'info'); return; }
+            if (globalChatSending) return;
             const input = document.getElementById('global-chat-input');
             const text = String(input && input.value || '').trim();
             if (!text) return;
             if (text.length > 500) { showToast('El mensaje no puede superar 500 caracteres.', 'error'); return; }
-            if (window.NexusBackend && NexusBackend.isReady() && currentUser.id) {
-                const { error } = await NexusBackend.client.from('global_chat').insert({ sender_id: currentUser.id, body: text });
-                if (error) {
-                    showToast(/rate limit/i.test(error.message || '') ? 'Estás enviando mensajes muy rápido. Espera un momento.' : 'No se pudo enviar el mensaje.', 'error');
+            globalChatSending = true;
+            try {
+                if (window.NexusBackend && NexusBackend.isReady() && currentUser.id) {
+                    const { data: inserted, error } = await NexusBackend.client
+                        .from('global_chat')
+                        .insert({ sender_id: currentUser.id, body: text })
+                        .select('id, sender_id, body, created_at')
+                        .single();
+                    if (error || !inserted) {
+                        showToast(/rate limit/i.test((error && error.message) || '') ? 'Estás enviando mensajes muy rápido. Espera un momento.' : 'No se pudo enviar el mensaje.', 'error');
+                        return;
+                    }
+                    if (input) input.value = '';
+                    await NexusBackend.ingestGlobalChatRow(inserted);
                     return;
                 }
+                localGlobalChatSession.push({
+                    id: 'global-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+                    email: normalizeEmailKey(currentUser.email),
+                    name: String(currentUser.name || 'Investigador'),
+                    creationNumber: currentUser.creationNumber || '?',
+                    text,
+                    createdAt: Date.now()
+                });
+                if (localGlobalChatSession.length > 500) localGlobalChatSession = localGlobalChatSession.slice(-500);
                 if (input) input.value = '';
-                await NexusBackend.refreshGlobalChat();
                 renderGlobalChat();
-                return;
+            } catch (err) {
+                console.error('NEXUS sendGlobalChatMessage error:', err);
+                showToast('No se pudo enviar el mensaje. Comprueba tu conexión e inténtalo de nuevo.', 'error');
+            } finally {
+                globalChatSending = false;
             }
-            const messages = getGlobalChatMessages();
-            messages.push({ id: 'global-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), email: normalizeEmailKey(currentUser.email), name: String(currentUser.name || 'Investigador'), creationNumber: currentUser.creationNumber || '?', text, createdAt: Date.now() });
-            store.setItem(GLOBAL_CHAT_KEY, JSON.stringify(messages.slice(-500)));
-            if (input) input.value = '';
-            renderGlobalChat();
         }
         window.addEventListener('storage', event => {
-            // Actualiza mensajes y posiciones TOP si otra pestaña modifica cuentas o el chat.
-            if ((event.key === GLOBAL_CHAT_KEY || event.key === 'nexus_users') && communityView === 'global') renderGlobalChat();
+            // Actualiza posiciones TOP si otra pestaña modifica las cuentas locales.
+            if (event.key === 'nexus_users' && communityView === 'global') renderGlobalChat();
         });
 
         // Reacciones y comentarios de los quizzes comunitarios.
@@ -318,15 +402,22 @@ function setCommunityView(view) {
             if (!quiz) return;
             if (window.NexusBackend && NexusBackend.isReady() && quiz.fromSupabase) {
                 if (quiz.creatorId === currentUser.id) { showToast('No puedes calificar tu propio quiz.', 'error'); return; }
-                const fb = (NexusBackend.state.quizFeedback && NexusBackend.state.quizFeedback[quizId]) || { votes: {} };
-                const prev = Number(fb.votes[currentUser.id] || 0);
-                if (prev === Number(value)) {
-                    await NexusBackend.client.from('quiz_votes').delete().eq('quiz_id', quizId).eq('voter_id', currentUser.id);
-                } else {
-                    await NexusBackend.client.from('quiz_votes').upsert({ quiz_id: quizId, voter_id: currentUser.id, vote: Number(value) === 1 ? 1 : -1 }, { onConflict: 'quiz_id,voter_id' });
+                try {
+                    const fb = (NexusBackend.state.quizFeedback && NexusBackend.state.quizFeedback[quizId]) || { votes: {} };
+                    const prev = Number(fb.votes[currentUser.id] || 0);
+                    if (prev === Number(value)) {
+                        const { error } = await NexusBackend.client.from('quiz_votes').delete().eq('quiz_id', quizId).eq('voter_id', currentUser.id);
+                        if (error) { showToast('No se pudo quitar tu reacción. Inténtalo de nuevo.', 'error'); return; }
+                    } else {
+                        const { error } = await NexusBackend.client.from('quiz_votes').upsert({ quiz_id: quizId, voter_id: currentUser.id, vote: Number(value) === 1 ? 1 : -1 }, { onConflict: 'quiz_id,voter_id' });
+                        if (error) { showToast('No se pudo guardar tu reacción. Inténtalo de nuevo.', 'error'); return; }
+                    }
+                    await NexusBackend.refreshCommunity();
+                    renderCommunityQuizzes();
+                } catch (err) {
+                    console.error('NEXUS setQuizReaction error:', err);
+                    showToast('No se pudo guardar tu reacción. Comprueba tu conexión e inténtalo de nuevo.', 'error');
                 }
-                await NexusBackend.refreshCommunity();
-                renderCommunityQuizzes();
                 return;
             }
             if (String(quiz.creator || '').toLowerCase() === String(currentUser.email || '').toLowerCase()) {
@@ -347,14 +438,19 @@ function setCommunityView(view) {
             if (!text) { showToast('Escribe un comentario antes de publicarlo.', 'error'); return; }
             if (text.length > 500) { showToast('El comentario no puede superar 500 caracteres.', 'error'); return; }
             if (window.NexusBackend && NexusBackend.isReady() && NexusBackend.isUuid(quizId)) {
-                const { error } = await NexusBackend.client.from('quiz_comments').insert({ quiz_id: quizId, author_id: currentUser.id, body: text });
-                if (error) {
-                    showToast(/rate limit/i.test(error.message || '') ? 'Espera un momento antes de comentar otra vez.' : 'No se pudo publicar el comentario.', 'error');
-                    return;
+                try {
+                    const { error } = await NexusBackend.client.from('quiz_comments').insert({ quiz_id: quizId, author_id: currentUser.id, body: text });
+                    if (error) {
+                        showToast(/rate limit/i.test(error.message || '') ? 'Espera un momento antes de comentar otra vez.' : 'No se pudo publicar el comentario.', 'error');
+                        return;
+                    }
+                    await NexusBackend.refreshCommunity();
+                    renderCommunityQuizzes();
+                    showToast('Comentario publicado.', 'success');
+                } catch (err) {
+                    console.error('NEXUS submitQuizComment error:', err);
+                    showToast('No se pudo publicar el comentario. Comprueba tu conexión e inténtalo de nuevo.', 'error');
                 }
-                await NexusBackend.refreshCommunity();
-                renderCommunityQuizzes();
-                showToast('Comentario publicado.', 'success');
                 return;
             }
             const feedback = getQuizFeedback(quizId);
@@ -550,15 +646,20 @@ function setCommunityView(view) {
         async function sendFriendRequest(targetIdOrEmail) {
             if (!currentUser) { openAuthModal('login'); return; }
             if (window.NexusBackend && NexusBackend.isReady()) {
-                const { data, error } = await NexusBackend.client.rpc('send_nexus_friend_request', { p_recipient_id: targetIdOrEmail });
-                if (error || !data || !data.success) {
-                    const code = data && data.code;
-                    showToast(code === 'already_friends' ? 'Ya son amigos.' : code === 'already_sent' ? 'Ya enviaste una solicitud a esta persona.' : 'No se pudo enviar la solicitud.', 'info');
-                    return;
+                try {
+                    const { data, error } = await NexusBackend.client.rpc('send_nexus_friend_request', { p_recipient_id: targetIdOrEmail });
+                    if (error || !data || !data.success) {
+                        const code = data && data.code;
+                        showToast(code === 'already_friends' ? 'Ya son amigos.' : code === 'already_sent' ? 'Ya enviaste una solicitud a esta persona.' : 'No se pudo enviar la solicitud.', code === 'already_friends' || code === 'already_sent' ? 'info' : 'error');
+                        return;
+                    }
+                    await NexusBackend.refreshSocial();
+                    showToast(data.auto_accepted ? '¡Ahora son amigos!' : 'Solicitud de amistad enviada.', 'success');
+                    renderSocialSection(); renderFriendLookupResult();
+                } catch (err) {
+                    console.error('NEXUS sendFriendRequest error:', err);
+                    showToast('No se pudo enviar la solicitud. Comprueba tu conexión e inténtalo de nuevo.', 'error');
                 }
-                await NexusBackend.refreshSocial();
-                showToast(data.auto_accepted ? '¡Ahora son amigos!' : 'Solicitud de amistad enviada.', 'success');
-                renderSocialSection(); renderFriendLookupResult();
                 return;
             }
             const target = normalizeEmailKey(targetIdOrEmail), me = normalizeEmailKey(currentUser.email), graph = getSocialGraph();
@@ -576,11 +677,16 @@ function setCommunityView(view) {
         async function acceptFriendRequest(senderIdOrEmail) {
             if (!currentUser) { openAuthModal('login'); return; }
             if (window.NexusBackend && NexusBackend.isReady()) {
-                const { data, error } = await NexusBackend.client.rpc('respond_nexus_friend_request', { p_sender_id: senderIdOrEmail, p_accept: true });
-                if (error || !data || !data.success) { showToast('La solicitud ya no está disponible.', 'error'); return; }
-                await NexusBackend.refreshSocial();
-                showToast('¡Ahora son amigos!', 'success');
-                renderSocialSection();
+                try {
+                    const { data, error } = await NexusBackend.client.rpc('respond_nexus_friend_request', { p_sender_id: senderIdOrEmail, p_accept: true });
+                    if (error || !data || !data.success) { showToast('La solicitud ya no está disponible.', 'error'); return; }
+                    await NexusBackend.refreshSocial();
+                    showToast('¡Ahora son amigos!', 'success');
+                    renderSocialSection();
+                } catch (err) {
+                    console.error('NEXUS acceptFriendRequest error:', err);
+                    showToast('No se pudo aceptar la solicitud. Comprueba tu conexión e inténtalo de nuevo.', 'error');
+                }
                 return;
             }
             const from = normalizeEmailKey(senderIdOrEmail), me = normalizeEmailKey(currentUser.email), graph = getSocialGraph();
@@ -594,9 +700,15 @@ function setCommunityView(view) {
         }
         async function declineFriendRequest(senderIdOrEmail) {
             if (window.NexusBackend && NexusBackend.isReady()) {
-                await NexusBackend.client.rpc('respond_nexus_friend_request', { p_sender_id: senderIdOrEmail, p_accept: false });
-                await NexusBackend.refreshSocial();
-                renderSocialSection(); showToast('Solicitud eliminada.', 'info');
+                try {
+                    const { data, error } = await NexusBackend.client.rpc('respond_nexus_friend_request', { p_sender_id: senderIdOrEmail, p_accept: false });
+                    if (error || !data || !data.success) { showToast('La solicitud ya no está disponible.', 'error'); await NexusBackend.refreshSocial(); renderSocialSection(); return; }
+                    await NexusBackend.refreshSocial();
+                    renderSocialSection(); showToast('Solicitud eliminada.', 'info');
+                } catch (err) {
+                    console.error('NEXUS declineFriendRequest error:', err);
+                    showToast('No se pudo rechazar la solicitud. Comprueba tu conexión e inténtalo de nuevo.', 'error');
+                }
                 return;
             }
             const from = normalizeEmailKey(senderIdOrEmail), me = normalizeEmailKey(currentUser && currentUser.email), graph = getSocialGraph();
@@ -708,14 +820,17 @@ function setCommunityView(view) {
                 }
             }
         }
-        function renderPrivateChat() {
+        function renderPrivateChat(forceScroll = false) {
             const empty = document.getElementById('private-chat-empty'), active = document.getElementById('private-chat-active');
             if (!empty || !active) return;
             const useRemote = Boolean(window.NexusBackend && NexusBackend.isReady());
             const other = activeChatEmail && (useRemote ? getRemoteProfileObj(activeChatEmail) : getPublicAccount(activeChatEmail));
             const validFriend = useRemote ? (other && isRemoteFriend(other.id)) : (other && areFriends(currentUser && currentUser.email, other.email));
+            const box = document.getElementById('private-chat-messages');
             if (!currentUser || !other || !validFriend) {
-                activeChatEmail = null; empty.classList.remove('hidden'); active.classList.add('hidden'); return;
+                activeChatEmail = null; empty.classList.remove('hidden'); active.classList.add('hidden');
+                if (box) { box.innerHTML = ''; delete box.dataset.chatKey; }
+                return;
             }
             empty.classList.add('hidden'); active.classList.remove('hidden');
             const name = document.getElementById('private-chat-name'), id = document.getElementById('private-chat-id'), avatar = document.getElementById('private-chat-avatar');
@@ -727,50 +842,100 @@ function setCommunityView(view) {
                 ? (NexusBackend.state.privateMessages || []).filter(m =>
                     (m.sender_id === currentUser.id && m.recipient_id === other.id) ||
                     (m.sender_id === other.id && m.recipient_id === currentUser.id)
-                  ).map(m => ({ own: m.sender_id === currentUser.id, text: m.body, createdAt: m.created_at ? new Date(m.created_at).getTime() : Date.now() }))
+                  ).map(m => ({ own: m.sender_id === currentUser.id, text: m.body, createdAt: m.created_at ? new Date(m.created_at).getTime() : Date.now(), pending: Boolean(m._pending) }))
                 : (getPrivateMessagesStore()[privateChatKey(currentUser.email, other.email)] || []).map(m => ({
-                    own: normalizeEmailKey(m.from) === normalizeEmailKey(currentUser.email), text: m.text || '', createdAt: m.createdAt
+                    own: normalizeEmailKey(m.from) === normalizeEmailKey(currentUser.email), text: m.text || '', createdAt: m.createdAt, pending: false
                   }));
-            const box = document.getElementById('private-chat-messages');
             if (!box) return;
+            const chatKey = String(other.id || other.email || '');
+            const sameChat = box.dataset.chatKey === chatKey;
+            const previousTop = box.scrollTop;
+            const nearBottom = box.scrollHeight - previousTop - box.clientHeight < 90;
+            const lastMessage = messages.length ? messages[messages.length - 1] : null;
+            const shouldStick = forceScroll || !sameChat || nearBottom || !!(lastMessage && lastMessage.own);
             box.innerHTML = messages.length ? messages.map(message => {
                 const own = message.own;
-                return `<div class="flex ${own ? 'justify-end' : 'justify-start'}"><div class="max-w-[85%] rounded-2xl px-3 py-2.5 ${own ? 'bg-cyan-500/15 border border-cyan-500/25 text-cyan-50 rounded-br-sm' : 'bg-space-800 border border-gray-700 text-gray-200 rounded-bl-sm'}"><p class="text-xs whitespace-pre-wrap break-words">${esc(message.text || '')}</p><p class="text-[9px] mt-1 text-right ${own ? 'text-cyan-300/60' : 'text-gray-500'}">${message.createdAt ? new Date(message.createdAt).toLocaleString('es-ES', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' }) : ''}</p></div></div>`;
+                return `<div class="flex ${own ? 'justify-end' : 'justify-start'}"><div class="max-w-[85%] rounded-2xl px-3 py-2.5 ${own ? 'bg-cyan-500/15 border border-cyan-500/25 text-cyan-50 rounded-br-sm' : 'bg-space-800 border border-gray-700 text-gray-200 rounded-bl-sm'} ${message.pending ? 'opacity-75' : ''}"><p class="text-xs whitespace-pre-wrap break-words">${esc(message.text || '')}</p><p class="text-[9px] mt-1 text-right ${own ? 'text-cyan-300/60' : 'text-gray-500'}">${message.pending ? 'Enviando… · ' : ''}${message.createdAt ? new Date(message.createdAt).toLocaleString('es-ES', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' }) : ''}</p></div></div>`;
             }).join('') : '<div class="h-full min-h-[250px] flex items-center justify-center text-center text-xs text-gray-500">Todavía no hay mensajes. ¡Saluda a tu amigo!</div>';
-            box.scrollTop = box.scrollHeight;
+            box.dataset.chatKey = chatKey;
+            if (shouldStick) box.scrollTop = box.scrollHeight;
+            else box.scrollTop = previousTop;
         }
+        let privateMessageSending = false;
         async function sendPrivateMessage() {
             if (!currentUser || !activeChatEmail) { showToast('Selecciona primero un amigo.', 'error'); return; }
+            if (privateMessageSending) return;
             const useRemote = Boolean(window.NexusBackend && NexusBackend.isReady());
-            if (useRemote) {
-                if (!isRemoteFriend(activeChatEmail)) { showToast('La conversación ya no está disponible.', 'error'); return; }
-                const input = document.getElementById('private-chat-input'), message = String(input && input.value || '').trim();
-                if (!message) return;
-                if (message.length > 1000) { showToast('El mensaje no puede superar 1000 caracteres.', 'error'); return; }
-                const { data, error } = await NexusBackend.client.rpc('send_nexus_private_message', { p_recipient_id: activeChatEmail, p_body: message });
-                if (error || !data || !data.success) {
-                    showToast(/rate limit/i.test((error && error.message) || '') ? 'Estás enviando mensajes muy rápido.' : 'No se pudo enviar el mensaje.', 'error');
-                    return;
-                }
-                if (input) input.value = '';
-                await NexusBackend.refreshSocial();
-                renderPrivateChat();
-                return;
-            }
-            if (!areFriends(currentUser.email, activeChatEmail)) { showToast('La conversación ya no está disponible.', 'error'); return; }
-            const input = document.getElementById('private-chat-input'), message = String(input && input.value || '').trim();
+            const input = document.getElementById('private-chat-input');
+            const message = String(input && input.value || '').trim();
             if (!message) return;
             if (message.length > 1000) { showToast('El mensaje no puede superar 1000 caracteres.', 'error'); return; }
-            const all = getPrivateMessagesStore(), key = privateChatKey(currentUser.email, activeChatEmail);
+            const recipient = activeChatEmail;
+            if (useRemote) {
+                if (!isRemoteFriend(recipient)) { showToast('La conversación ya no está disponible.', 'error'); return; }
+                privateMessageSending = true;
+                const tempId = 'pending-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+                const optimistic = {
+                    id: tempId, _tempId: tempId, _pending: true,
+                    sender_id: currentUser.id, recipient_id: recipient, body: message,
+                    created_at: new Date().toISOString(), read_at: null
+                };
+                NexusBackend.state.privateMessages.push(optimistic);
+                if (input) input.value = '';
+                renderPrivateChat(true);
+                try {
+                    const { data, error } = await NexusBackend.client.rpc('send_nexus_private_message', { p_recipient_id: recipient, p_body: message });
+                    if (error || !data || !data.success) {
+                        NexusBackend.state.privateMessages = NexusBackend.state.privateMessages.filter(m => m._tempId !== tempId && m.id !== tempId);
+                        if (input && !input.value && activeChatEmail === recipient) input.value = message;
+                        if (activeChatEmail === recipient) renderPrivateChat(true);
+                        const code = data && data.code;
+                        showToast(
+                            /rate limit/i.test((error && error.message) || '') ? 'Estás enviando mensajes muy rápido. Espera un momento.'
+                                : code === 'not_friends' ? 'Solo puedes chatear con amigos aceptados.'
+                                : code === 'invalid_body' ? 'El mensaje no es válido.'
+                                : 'No se pudo enviar el mensaje. Inténtalo de nuevo.',
+                            'error'
+                        );
+                        return;
+                    }
+                    const pendingIndex = NexusBackend.state.privateMessages.findIndex(m => m._tempId === tempId || m.id === tempId);
+                    if (pendingIndex >= 0) {
+                        const realIndex = data.message_id
+                            ? NexusBackend.state.privateMessages.findIndex(m => !m._pending && String(m.id) === String(data.message_id))
+                            : -1;
+                        if (realIndex >= 0) NexusBackend.state.privateMessages.splice(pendingIndex, 1);
+                        else {
+                            const pending = NexusBackend.state.privateMessages[pendingIndex];
+                            pending.id = data.message_id || tempId;
+                            pending._pending = !data.message_id;
+                            delete pending._tempId;
+                        }
+                    }
+                    if (activeChatEmail === recipient) renderPrivateChat(true);
+                    await NexusBackend.refreshSocial();
+                    if (currentUser && typeof renderSocialSection === 'function') renderSocialSection();
+                } catch (err) {
+                    NexusBackend.state.privateMessages = NexusBackend.state.privateMessages.filter(m => m._tempId !== tempId && m.id !== tempId);
+                    if (input && !input.value && activeChatEmail === recipient) input.value = message;
+                    if (activeChatEmail === recipient) renderPrivateChat(true);
+                    showToast('No se pudo enviar el mensaje. Comprueba tu conexión e inténtalo de nuevo.', 'error');
+                } finally {
+                    privateMessageSending = false;
+                }
+                return;
+            }
+            if (!areFriends(currentUser.email, recipient)) { showToast('La conversación ya no está disponible.', 'error'); return; }
+            const all = getPrivateMessagesStore(), key = privateChatKey(currentUser.email, recipient);
             all[key] = Array.isArray(all[key]) ? all[key] : [];
-            const messageRecord = { id: 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), from: normalizeEmailKey(currentUser.email), to: activeChatEmail, text: message, createdAt: Date.now(), read: false };
+            const messageRecord = { id: 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), from: normalizeEmailKey(currentUser.email), to: recipient, text: message, createdAt: Date.now(), read: false };
             all[key].push(messageRecord);
             all[key] = all[key].slice(-500);
             store.setItem(PRIVATE_MESSAGES_KEY, JSON.stringify(all));
             const preview = message.length > 90 ? message.slice(0, 87) + '…' : message;
-            notifyAccount(activeChatEmail, 'message', 'Nuevo mensaje privado', `${currentUser.name}: ${preview}`, { email: normalizeEmailKey(currentUser.email), messageId: messageRecord.id });
+            notifyAccount(recipient, 'message', 'Nuevo mensaje privado', `${currentUser.name}: ${preview}`, { email: normalizeEmailKey(currentUser.email), messageId: messageRecord.id });
             if (input) input.value = '';
-            renderPrivateChat();
+            renderPrivateChat(true);
         }
 
         function renderCommunityCreator() {
